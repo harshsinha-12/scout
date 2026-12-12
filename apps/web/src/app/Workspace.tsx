@@ -28,11 +28,12 @@ import { Markdown } from "./Markdown";
 import { grabScreen, imageFrom, linkSnapshot, type Capt, grabWatching } from "./capture";
 import { scopeChips } from "../lib/scope-chips";
 import { answerWith } from "../lib/clarify-option";
-import { lastResearch, readResearchLocation, rememberResearch, RESEARCH_CALL_BUDGET, voiceStoryboardHref, weeklyMoveStoryboardHref, workflowHref } from "../lib/workflow";
+import { askForReel, lastResearch, readResearchLocation, rememberResearch, RESEARCH_CALL_BUDGET, voiceStoryboardHref, weeklyMoveStoryboardHref, workflowHref } from "../lib/workflow";
 import ResearchVoiceStage from "./ResearchVoiceStage";
 import { keepsListening, quickIntent, quickReply, fixScoutWords } from "../lib/turn-taking";
 import { openAppLink, pickTranscript, setWisprPreferred, WISPR_START, WISPR_STOP, WISPR_WAIT_MS, wisprPossible, wisprPreferred } from "../lib/wispr";
 import { WorkspaceNav } from "./WorkspaceNav";
+import { CallsInvite } from "./CallsInvite";
 import "../styles/workflow.css";
 import { currentWorkspace } from "../lib/accounts";
 import { AccountControls, AppBrand, inDemo } from "./AccountGate";
@@ -53,7 +54,7 @@ import {
   isVoiceLang,
   spokenAck,
   spokenSummary,
-  spokenInsight,
+  spokenFinding,
   VOICE_LANGS,
   type VoiceLang,
 } from "../lib/voice-text";
@@ -169,6 +170,14 @@ export function Workspace() {
   const voiceSession = useRef<number | null>(null);
   const sessionCount = useRef(0);
   const voiceClarification = useRef("");
+  // A spoken request Scout has read back and is waiting to hear "haan" for. The approval belongs to one voice session and to
+  // the exact words read back: leaving the session, the next turn, an edit or any submit takes it off the table.
+  const confirmAsk = useRef<{ text: string; session: number } | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const revokeConfirm = () => {
+    confirmAsk.current = null;
+    setConfirming(false);
+  };
   const cancelReplyWait = useRef<() => void>(() => {});
   const orbRef = useRef<HTMLDivElement>(null);
   const [capture, setCapture] = useState<Capt | null>(null);
@@ -430,7 +439,11 @@ export function Workspace() {
         return;
       }
       leaveVoiceMode();
-      if (playedToEnd && !document.hidden) location.assign(next);
+      if (playedToEnd && !document.hidden) {
+        const asked = readResearchLocation(new URL(next, location.origin).searchParams);
+        if (asked) askForReel(asked.id);
+        location.assign(next);
+      }
       else setNotice({ tone: "info", text: voiceLang === "hi-IN" ? "रिसर्च तैयार है।" : "Research is ready." });
     });
   };
@@ -457,6 +470,7 @@ export function Workspace() {
 
   const submit = async (said = text, viaVoice = false) => {
     const words = said.trim();
+    revokeConfirm();
     if (!words || busy || opening) return;
     const session = viaVoice ? voiceSession.current : null;
     const canReply = () => viaVoice && (session === null ? readAloud : voiceSession.current === session);
@@ -619,20 +633,16 @@ export function Workspace() {
       setTimeout(() => setRemembered([]), 6000);
     }, () => undefined);
   };
-  const confirmAsk = useRef<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
   const onSaid = (said: string) => {
     // Confirming a request Scout read back: "haan" starts it, "nahi" drops it, anything else becomes the new request.
-    const pending = confirmAsk.current;
+    // The readback is answered by the next thing the owner says in the same voice session, or not at all: it is taken off
+    // the table before these words are read, so a later "ok" can never start a request the owner has moved on from.
+    const asked = confirmAsk.current;
+    revokeConfirm();
+    const pending = asked && asked.session === voiceSession.current ? asked.text : null;
     if (pending) {
-      if (YES.test(said.trim())) {
-        confirmAsk.current = null;
-        setConfirming(false);
-        return void submit(pending, true);
-      }
+      if (YES.test(said.trim())) return void submit(pending, true);
       if (NO.test(said.trim())) {
-        confirmAsk.current = null;
-        setConfirming(false);
         setText("");
         return void speakSmart(voiceLang === "en-IN" ? "Okay. Tell me again whenever you're ready." : "Theek hai. Jab chahein dobara boliye.", voiceLang, serverVoiceOut).catch(() => {});
       }
@@ -642,12 +652,13 @@ export function Workspace() {
     if (instant && (voiceSession.current !== null || autoSend)) return answerInstantly(said, instant);
     setQuickLine("");
     setText(said);
-    if (voiceSession.current !== null) {
+    const session = voiceSession.current;
+    if (session !== null) {
       const previous = voiceClarification.current;
       if (previous) return void submit(answerWith(previous, said), true); // answering Scout's own question: carry on
       // A new request: Scout reads back what it heard and asks before spending a research run. The start button glows,
       // and "haan" / a tap starts it, so a misheard word never sends Scout off on the wrong errand.
-      confirmAsk.current = said;
+      confirmAsk.current = { text: said, session };
       setConfirming(true);
       const line = voiceLang === "en-IN" ? `I heard: ${said}. Shall I start the research?` : `Maine suna: ${said}. Research shuru karoon?`;
       void speakSmart(line, voiceLang, serverVoiceOut).catch(() => {});
@@ -756,6 +767,7 @@ export function Workspace() {
     if (session === null) return;
     voiceSession.current = null;
     voiceClarification.current = "";
+    revokeConfirm(); // "Type instead", End voice, Escape or a hidden tab: the readback is no longer waiting for a yes
     if (speakNext.current?.session === session) speakNext.current = null;
     cancelReplyWait.current();
     endConversation();
@@ -915,11 +927,8 @@ export function Workspace() {
       return;
     }
     const next = voiceStoryboardHref(view);
-    const finding = view.insights[0]?.text;
-    const line = [
-      summary,
-      finding && spokenInsight(finding, voiceLang),
-    ].filter(Boolean).join(" ");
+    // spokenFinding is silent for a stopped or failed run, so an unfinished pattern is never read out as the result
+    const line = [summary, spokenFinding(view, voiceLang)].filter(Boolean).join(" ");
     speakInSession(line, target.session, next);
     // target pins this reply to the result of the voice request, independent of later UI changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1081,6 +1090,7 @@ export function Workspace() {
       <header ref={topRef} className="ws-top workspace-header">
         <AppBrand className="ws-brand" />
         <div className="ws-actions">
+          <CallsInvite />
           <SoundToggle />
           {view && <details className="research-export account-menu">
             <summary>Export</summary>
@@ -1662,7 +1672,10 @@ export function Workspace() {
                       ? "Change your mind out loud, or type it"
                       : "Describe your research idea…"
                 }
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => {
+                  revokeConfirm(); // edited words are a new draft, not the request that was read back
+                  setText(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                     e.preventDefault();
@@ -1688,7 +1701,6 @@ export function Workspace() {
                 <button
                   className={`btn btn-primary${confirming ? " is-confirm" : ""}`}
                   disabled={busy || opening || !text.trim()}
-                  onClick={() => { confirmAsk.current = null; setConfirming(false); }}
                 >
                   {busy ? "Working" : confirming ? "Yes, start research" : view && !viewing ? "Update" : "Investigate"}
                 </button>

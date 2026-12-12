@@ -121,6 +121,16 @@ export function stopSpeaking() {
   if (idleWaiters.size) scheduleIdle();
 }
 
+/** Audio asked for ahead of time, so a line Scout is about to say starts without the wait for it to be made. */
+const ahead = new Map<string, Promise<Blob>>();
+export function prefetchSpeech(text: string, lang: VoiceLang) {
+  const key = `${lang}\n${text}`;
+  if (ahead.has(key)) return;
+  const audio = aiApi.speak(text, lang);
+  audio.catch(() => undefined); // speakSmart sees the same failure and falls back to the device voice
+  ahead.set(key, audio);
+}
+
 /**
  * Speak a reply. Only the newest, non-cancelled reply owns playback.
  * If cloud playback fails for the current reply, fall back to the device voice.
@@ -135,7 +145,10 @@ export async function speakSmart(text: string, lang: VoiceLang, server: boolean,
     let release: (() => void) | undefined;
     let completed = false;
     try {
-      const blob = await aiApi.speak(text, lang);
+      const key = `${lang}\n${text}`;
+      const early = ahead.get(key);
+      ahead.delete(key);
+      const blob = await (early ?? aiApi.speak(text, lang));
       if (generation !== speechGeneration) return;
       url = URL.createObjectURL(blob);
       const audio = new Audio(url);
@@ -637,10 +650,13 @@ export function useRecorderInput(opts: { script?: "roman"; lang: VoiceLang; onFi
       rolling = r;
       r.ondataavailable = (e) => e.data.size && parts.push(e.data);
       r.onstop = () => {
+        // The turn is over (finished, cancelled, the tab hidden): this clip is never sent. Only the full clip of a turn
+        // the owner let finish is transcribed after that.
+        if (stopped) return;
         if (lastVoice < started || browserCaption) return; // silence, or the browser's own captions came back
         void aiApi.transcribe(new Blob(parts, { type: r.mimeType || "audio/webm" }), handlers.current.lang, rollAbort.signal, handlers.current.script)
           .then((x) => {
-            if (!x.text || stale() || browserCaption || finalPending.current) return;
+            if (!x.text || stopped || stale() || browserCaption || finalPending.current) return;
             rollText[n] = x.text;
             handlers.current.onInterim?.(rollText.filter(Boolean).join(" "));
           })
@@ -687,6 +703,7 @@ export function useRecorderInput(opts: { script?: "roman"; lang: VoiceLang; onFi
       clearTimeout(rollStart);
       (live as LiveListen | null)?.stop();
       clearTimeout(rollTimer);
+      rollAbort.abort(); // however the turn ends, caption clips still on their way are dropped, not transcribed
       try { if (rolling && rolling.state !== "inactive") rolling.stop(); } catch { /* already stopped */ }
       cancelAnimationFrame(raf);
       handlers.current.onLevel?.(0);
@@ -736,7 +753,6 @@ export function useRecorderInput(opts: { script?: "roman"; lang: VoiceLang; onFi
       }
       setTranscribing(true);
       finalPending.current = true;
-      rollAbort.abort(); // the full clip is on its way: rolling captions would only arrive after it
       const controller = new AbortController();
       transcription.current = controller;
       let outcome: TurnOutcome = "error";
